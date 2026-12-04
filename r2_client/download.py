@@ -36,6 +36,7 @@ _INTERNAL_REQUEST = "X-Iota-Download-Request"
 _FLOW_ID = "iota_r2_download_id"
 _CHUNK_SIZE = 64 * 1024
 _REPLACEMENT_HEADER_TIMEOUT = 20.0
+_REPLACEMENT_PREFIX_READ_TIMEOUT = 60.0
 _REPLACEMENT_STREAM_STALL_TIMEOUT = 30.0
 _EVENT_HISTORY_LIMIT = 1000
 _REQUEST_CAPTURE_MAX_BYTES = 10 * 1024 * 1024
@@ -737,20 +738,6 @@ class R2DownloadRouter:
             self._stats["slow_detected"] += 1
             self._record(context, "slow_detected", rate=rate, stage="slow_window")
 
-        progress = _progress_percent(
-            context.delivered_bytes, context.response_content_length
-        )
-        if progress is not None and progress >= 70.0:
-            context.takeover_skip_reason = "DOWNLOAD_70_PERCENT_REACHED"
-            self._record(
-                context,
-                "takeover_skipped",
-                rate=rate,
-                reason=context.takeover_skip_reason,
-                stage="progress_limit",
-                extra_fields={"progress_percent": round(progress, 2)},
-            )
-            return None
         return await self._try_takeover(context, original, rate)
 
     def _record_download_summary(self, context: _RequestContext) -> None:
@@ -908,7 +895,7 @@ class R2DownloadRouter:
                     while remaining:
                         piece = await asyncio.wait_for(
                             replacement.content.read(min(_CHUNK_SIZE, remaining)),
-                            timeout=_REPLACEMENT_STREAM_STALL_TIMEOUT,
+                            timeout=_REPLACEMENT_PREFIX_READ_TIMEOUT,
                         )
                         if not piece:
                             raise ValueError("replacement_prefix_truncated")
