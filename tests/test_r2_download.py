@@ -16,6 +16,7 @@ from r2_client.download import (
     R2DownloadRouter,
     _RateWindow,
     _upstream_ssl_context,
+    _REPLACEMENT_PREFIX_READ_TIMEOUT,
     _REPLACEMENT_STREAM_STALL_TIMEOUT,
     _REQUEST_CAPTURE_MAX_BYTES,
     _RequestContext,
@@ -88,6 +89,9 @@ class RateWindowTests(unittest.TestCase):
 
 
 class ProgressTests(unittest.TestCase):
+    def test_replacement_prefix_read_timeout_is_60_seconds(self):
+        self.assertEqual(_REPLACEMENT_PREFIX_READ_TIMEOUT, 60.0)
+
     def test_replacement_stream_stall_timeout_is_30_seconds(self):
         self.assertEqual(_REPLACEMENT_STREAM_STALL_TIMEOUT, 30.0)
 
@@ -95,7 +99,7 @@ class ProgressTests(unittest.TestCase):
         self.assertIsNone(_progress_percent(10, None))
         self.assertIsNone(_progress_percent(10, 0))
 
-    def test_seventy_percent_boundary_is_inclusive(self):
+    def test_progress_percent_calculation_and_clamping(self):
         self.assertEqual(_progress_percent(69, 100), 69.0)
         self.assertEqual(_progress_percent(70, 100), 70.0)
         self.assertEqual(_progress_percent(120, 100), 100.0)
@@ -355,7 +359,7 @@ class DownloadRouterUnitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.router._contexts[request_id] = context
         try:
-            with patch("r2_client.download._REPLACEMENT_STREAM_STALL_TIMEOUT", 0.05):
+            with patch("r2_client.download._REPLACEMENT_PREFIX_READ_TIMEOUT", 0.05):
                 async with ClientSessionForTest() as client:
                     response = await client.get(
                         f"http://127.0.0.1:{self.router._port}/{request_id}",
@@ -829,26 +833,23 @@ class DownloadRouterUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.router._stats["takeover_slot_released"], 1)
         self.assertGreaterEqual(context.slot_held_ms, 0.0)
 
-    async def test_seventy_percent_progress_skips_takeover(self):
-        context = _RequestContext(
-            "progress-limit", "https://example.invalid/x", (), None, False,
-            asyncio.get_running_loop().time(),
-        )
-        context.response_content_length = 100
-        context.delivered_bytes = 70
-        context.final_status = "completed"
-        self.router._open_upstream = AsyncMock(side_effect=AssertionError("must not open proxy"))
-
-        result = await self.router._consider_takeover(context, None, 4.0)
-
-        self.assertIsNone(result)
-        self.assertEqual(context.takeover_skip_reason, "DOWNLOAD_70_PERCENT_REACHED")
-        self.assertFalse(context.takeover_attempted)
-        self.router._record_download_summary(context)
-        summary = self.router._last_event
-        self.assertEqual(summary["result"], "download_summary")
-        self.assertEqual(summary["progress_percent"], 70.0)
-        self.assertEqual(summary["skip_reason"], "DOWNLOAD_70_PERCENT_REACHED")
+    async def test_high_progress_does_not_prevent_slow_takeover(self):
+        for delivered in (70, 95, 99):
+            with self.subTest(delivered=delivered):
+                context = _RequestContext(
+                    "high-progress", "https://example.invalid/x", (), None, False,
+                    asyncio.get_running_loop().time(),
+                )
+                context.response_content_length = 100
+                context.delivered_bytes = delivered
+                original = SimpleNamespace()
+                replacement = SimpleNamespace()
+                with patch.object(self.router, "_try_takeover", new=AsyncMock(return_value=replacement)) as attempt:
+                    result = await self.router._consider_takeover(context, original, 4.0)
+                    attempt.assert_awaited_once_with(context, original, 4.0)
+                self.assertIs(result, replacement)
+                self.assertTrue(context.slow_detected)
+                self.assertIsNone(context.takeover_skip_reason)
 
     async def test_takeover_failure_persists_safe_stage_and_reason(self):
         context = _RequestContext(
